@@ -237,7 +237,9 @@ function walk(n,trigger){
 }
 const x={touch,cold,walk,count:0}
 console.log("first",x.walk(4,-1),x.walk(5,-1),x.count)
-x.cold=function(i){ console.log("other",i,this.count); return 7 }
+// Keep the replacement outside the static set of closure origins.
+// The loop must check the previously predicted target when first used.
+x.cold=[function(i){ console.log("other",i,this.count); return 7 }].pop()
 console.log("mid",x.walk(4,2),x.count)
 Object.defineProperty(x,"cold",{get(){console.log("getter",this.count);throw "halt"}})
 try{x.walk(4,1)}catch(e){console.log(e,x.count)}
@@ -246,10 +248,12 @@ try{x.walk(4,1)}catch(e){console.log(e,x.count)}
     .unwrap();
     // Leave the outer calls unsampled. The two loop sites should
     // look hot relative to the number of entries into walk.
-    profile(&dir, Some("walk"));
     let control = compile(&dir, "empty");
-    let modes = ["check-index", "check-demand"];
+    let modes = ["check-static-demand", "check-index", "check-demand"];
     for mode in modes {
+        if mode == "check-index" {
+            profile(&dir, Some("walk"));
+        }
         assert_eq!(compile(&dir, mode)["ibcSha256"], control["ibcSha256"]);
         let c = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
         assert_eq!(c.matches("ib4_bind_method(vm,layout,").count(), 2);
@@ -258,11 +262,111 @@ try{x.walk(4,1)}catch(e){console.log(e,x.count)}
             if mode == "check-index" { 2 } else { 0 }
         );
     }
+    check_entry(&dir, "check-static-demand");
     check_entry(&dir, "check-demand");
     compare_budgets(&dir, &modes, |log| {
         assert_eq!(
             log.trim(),
             "first 10 15 9\nother 2 12\nmid 17 13\ngetter 15\nhalt 15"
+        );
+    });
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// @ref LLP 0037.000#259 — a mandatory call through a handler cannot
+// complete in the native-only arm. Preserve a path around a cold call.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn predicted_backedge() {
+    for conditional in [false, true] {
+        let dir = workspace(if conditional {
+            "conditional-edge"
+        } else {
+            "mandatory-edge"
+        });
+        let source = r#"
+function touch(i){this.count+=1; return i+1}
+function visit(i){try{if(i===2) throw "halt"; return i}finally{this.seen+=1}}
+function walk(n,at){
+   let total=0
+   for(let i=0;i<n;i++){
+      GUARD this.visit(i)
+      total+=this.touch(i)
+   }
+   return total
+}
+const x={visit,touch,walk,count:0,seen:0}
+console.log(x.walk(2,-1),x.count,x.seen)
+try{x.walk(4,2)}catch(e){console.log(e,x.count,x.seen)}
+x.visit=[i=>i].pop()
+console.log(x.walk(3,2),x.count,x.seen)
+"#
+        .replace("GUARD", if conditional { "if(i===at)" } else { "" });
+        fs::write(dir.join("main.mjs"), source).unwrap();
+        let control = compile(&dir, "empty");
+        profile(&dir, Some("walk"));
+        let modes = ["check-index", "check-demand"];
+        for mode in modes {
+            assert_eq!(compile(&dir, mode)["ibcSha256"], control["ibcSha256"]);
+            let c = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
+            assert_eq!(
+                c.contains("ibex_aot_loop_path_"),
+                conditional || mode == "check-index",
+                "conditional={conditional}, {mode}"
+            );
+        }
+        compare_budgets(&dir, &modes, |log| {
+            assert_eq!(
+                log.trim(),
+                if conditional {
+                    "3 2 0\nhalt 4 1\n6 7 1"
+                } else {
+                    "3 2 2\nhalt 4 5\n6 7 5"
+                }
+            );
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+// @ref LLP 0037.000#263 — only the second site ever executes the
+// original target. A successful checked entry needs its live cache.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn shared_method_sites() {
+    let dir = workspace("shared-method-sites");
+    fs::write(
+        dir.join("main.mjs"),
+        r#"
+function touch(i){ this.count+=1; return i+1 }
+function walk(n,trigger){
+    let sum=0
+    for(let i=0;i<n;i++){
+        if(i===trigger) sum+=this.touch(i)
+        sum+=this.touch(i)
+    }
+    return sum
+}
+const x={touch,walk,count:0}
+console.log("first",x.walk(4,-1),x.walk(5,-1),x.count)
+x.touch=[function(i){ this.count+=2; return 7 }].pop()
+console.log("other",x.walk(2,1),x.count)
+Object.defineProperty(x,"touch",{get(){console.log("getter",this.count);throw "halt"}})
+try{x.walk(2,0)}catch(e){console.log(e,x.count)}
+"#,
+    )
+    .unwrap();
+    let control = compile(&dir, "empty");
+    let mode = "check-static-sites";
+    assert_eq!(compile(&dir, mode)["ibcSha256"], control["ibcSha256"]);
+    let c = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
+    assert_eq!(c.matches("ib4_bind_method(vm,layout,").count(), 2);
+    assert!(c.contains("if (!targets[0].closure) ib4_bind_method("));
+    check_entry(&dir, mode);
+    compare_budgets(&dir, &[mode], |log| {
+        assert_eq!(
+            log.trim(),
+            "first 10 15 9\nother 21 15\ngetter 15\nhalt 15"
         );
     });
     fs::remove_dir_all(dir).unwrap();

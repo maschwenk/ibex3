@@ -366,6 +366,15 @@ fn main() {
 
     let configure_plain = |build: &mut cc::Build, opt_flag: &str| {
         build.include(&out_dir);
+        // Debug info records the generated header's path. Give OUT_DIR one name
+        // so ELF and Mach-O objects are the same in every target directory.
+        // `-ffile-prefix-map` would also change coverage data, and llvm-cov
+        // could not find the header. Clang splits the flag at the first `=`,
+        // so a path with one in it would garble other debug paths.
+        let out_dir = out_dir.display().to_string();
+        if !out_dir.contains('=') {
+            build.flag_if_supported(gnu(&format!("-fdebug-prefix-map={out_dir}=OUT_DIR")));
+        }
         build.flag_if_supported(gnu(opt_flag));
         build.flag_if_supported(gnu("-ffp-contract=off"));
         build.flag_if_supported(gnu("-fno-unwind-tables"));
@@ -640,11 +649,10 @@ fn main() {
             } else {
                 add_helpers(&mut build);
             }
-            // @ref LLP 0001#3.4 — use direct threading only with the
-            // ARM64 interpreter. Both entries share the same C helpers.
+            // @ref LLP 0001#3.4 -- use direct threading with the ARM64
+            // interpreter on macOS (with or without JIT) and mobile targets.
             if compiler.is_like_clang()
                 && (target_triple == "aarch64-apple-darwin" || mobile_interpreter)
-                && env::var_os("CARGO_FEATURE_JIT").is_none()
                 && env::var_os("CARGO_FEATURE_LASER_ARITH_DISPATCH").is_none()
                 // @ref LLP 0037.000#33 — promoted call handlers bypass PROFILE_CALL.
                 // Keep the training VM on the instrumented dispatch path.
